@@ -14,7 +14,7 @@
  * callers do not need to await it; state updates trigger re-renders.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useOffline } from "./useOffline";
 import { useAuth } from "./useAuth";
 import { api, ApiError } from "@/lib/api";
@@ -26,7 +26,6 @@ import {
 import type { TradeListResponse } from "@/lib/api/types";
 
 const DOMAIN = "trades_list" as const;
-const CACHE_KEY = "list"; // single key — the full paginated response is per-filter
 
 export interface TradesListParams {
   status?: string;
@@ -67,34 +66,40 @@ export function useCachedTrades(
   const paramsRef = useRef(params);
   paramsRef.current = params;
 
-  // Seed state from cache on first render
-  const initialRead = cacheRead<TradeListResponse>(DOMAIN, cacheKey);
-  const [data, setData] = useState<TradeListResponse | null>(
-    initialRead.entry?.data ?? null,
-  );
-  const [isStale, setIsStale] = useState(initialRead.isStale);
-  const [cachedAt, setCachedAt] = useState<number | null>(
-    initialRead.entry?.cachedAt ?? null,
-  );
-  const [isLoading, setIsLoading] = useState(initialRead.isMiss);
+  // Deterministic SSR-safe defaults — cache is hydrated inside an effect so
+  // server HTML and client hydration always match.
+  const [data, setData] = useState<TradeListResponse | null>(null);
+  const [isStale, setIsStale] = useState(false);
+  const [cachedAt, setCachedAt] = useState<number | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Track whether a fetch is in flight to avoid double-firing
-  const fetchingRef = useRef(false);
+  // Abort in-flight requests when params change or the hook unmounts.
+  const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
 
   const fetchFresh = useCallback(async () => {
-    if (!isAuthenticated || !token || isOffline || fetchingRef.current) return;
+    if (!isAuthenticated || !token || isOffline) return;
 
-    fetchingRef.current = true;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setError(null);
 
     try {
-      const fresh = await api.trades.list(token, paramsRef.current);
+      const fresh = await api.trades.list(token, paramsRef.current, {
+        signal: controller.signal,
+      });
+      if (seq !== requestSeqRef.current) return;
       cacheWrite(DOMAIN, cacheKey, fresh);
       setData(fresh);
       setIsStale(false);
       setCachedAt(Date.now());
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      if (err instanceof Error && err.name === "AbortError") return;
       const msg =
         err instanceof ApiError
           ? err.message
@@ -103,12 +108,13 @@ export function useCachedTrades(
             : "Failed to load trades";
       setError(msg);
     } finally {
-      setIsLoading(false);
-      fetchingRef.current = false;
+      if (seq === requestSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [isAuthenticated, token, isOffline, cacheKey]);
 
-  // Re-read cache when params change
+  // Hydrate from cache on mount and whenever params change.
   useEffect(() => {
     const read = cacheRead<TradeListResponse>(DOMAIN, cacheKey);
     if (read.entry) {
@@ -117,16 +123,26 @@ export function useCachedTrades(
       setCachedAt(read.entry.cachedAt);
       setIsLoading(false);
     } else {
+      setData(null);
+      setIsStale(false);
+      setCachedAt(null);
       setIsLoading(true);
     }
   }, [cacheKey]);
 
-  // Trigger background revalidation when online
+  // Trigger background revalidation when online.
   useEffect(() => {
     if (!isOffline && isAuthenticated && token) {
       void fetchFresh();
     }
   }, [isOffline, isAuthenticated, token, fetchFresh]);
+
+  // Abort any in-flight request on unmount.
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const refetch = useCallback(() => {
     void fetchFresh();

@@ -211,3 +211,45 @@ describe("useCachedTrades — fetch error", () => {
     expect(result.current.isLoading).toBe(false);
   });
 });
+
+describe("useCachedTrades — rapid filter switching", () => {
+  it("aborts the in-flight request and fetches the newly requested filter", async () => {
+    setupOnline();
+    mockCacheRead.mockReturnValue(missResult());
+
+    const firstFilter = { status: "OPEN", page: 1 };
+    const secondFilter = { status: "CLOSED", page: 2 };
+    const secondTrades = {
+      items: [{ tradeId: "t2", status: "CLOSED" }],
+      pagination: { page: 2, limit: 20, total: 1, totalPages: 1 },
+    };
+
+    let resolveFirst: (value: unknown) => void = () => {};
+    const firstPromise = new Promise((resolve) => {
+      resolveFirst = resolve;
+    });
+
+    mockTradesList
+      .mockImplementationOnce(() => firstPromise)
+      .mockResolvedValueOnce(secondTrades);
+
+    const { result, rerender } = renderHook(
+      ({ params }) => useCachedTrades(params),
+      { initialProps: { params: firstFilter } },
+    );
+
+    await waitFor(() => expect(mockTradesList).toHaveBeenCalledTimes(1));
+
+    rerender({ params: secondFilter });
+
+    await waitFor(() => expect(mockTradesList).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.data).toEqual(secondTrades));
+
+    // Resolve the superseded request late; it must not overwrite the new data.
+    await act(async () => {
+      resolveFirst(MOCK_TRADES);
+    });
+
+    expect(result.current.data).toEqual(secondTrades);
+  });
+});

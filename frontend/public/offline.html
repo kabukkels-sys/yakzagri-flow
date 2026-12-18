@@ -7,6 +7,62 @@
     <style>
       :root {
         color-scheme: light dark;
+        --bg: #0b1120;
+        --card: #111827;
+        --border: #1f2937;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --heading: #64748b;
+        --item: #1e293b;
+        --item-hover: #273449;
+        --accent: #38bdf8;
+        --accent-hover: #7dd3fc;
+        --accent-text: #0b1120;
+        --shadow: rgba(0, 0, 0, 0.35);
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f1f5f9;
+          --card: #ffffff;
+          --border: #e2e8f0;
+          --text: #0f172a;
+          --muted: #475569;
+          --heading: #64748b;
+          --item: #f1f5f9;
+          --item-hover: #e2e8f0;
+          --accent: #0284c7;
+          --accent-hover: #0369a1;
+          --accent-text: #ffffff;
+          --shadow: rgba(15, 23, 42, 0.12);
+        }
+      }
+      :root[data-theme="light"] {
+        --bg: #f1f5f9;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --heading: #64748b;
+        --item: #f1f5f9;
+        --item-hover: #e2e8f0;
+        --accent: #0284c7;
+        --accent-hover: #0369a1;
+        --accent-text: #ffffff;
+        --shadow: rgba(15, 23, 42, 0.12);
+      }
+      :root[data-theme="dark"] {
+        --bg: #0b1120;
+        --card: #111827;
+        --border: #1f2937;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --heading: #64748b;
+        --item: #1e293b;
+        --item-hover: #273449;
+        --accent: #38bdf8;
+        --accent-hover: #7dd3fc;
+        --accent-text: #0b1120;
+        --shadow: rgba(0, 0, 0, 0.35);
       }
       * {
         box-sizing: border-box;
@@ -20,17 +76,17 @@
         padding: 24px;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
           Helvetica, Arial, sans-serif;
-        background: #0b1120;
-        color: #e2e8f0;
+        background: var(--bg);
+        color: var(--text);
       }
       .card {
         width: 100%;
         max-width: 480px;
-        background: #111827;
-        border: 1px solid #1f2937;
+        background: var(--card);
+        border: 1px solid var(--border);
         border-radius: 16px;
         padding: 32px;
-        box-shadow: 0 20px 40px rgba(0, 0, 0, 0.35);
+        box-shadow: 0 20px 40px var(--shadow);
       }
       .brand {
         display: flex;
@@ -45,8 +101,8 @@
         width: 12px;
         height: 12px;
         border-radius: 50%;
-        background: #38bdf8;
-        box-shadow: 0 0 12px #38bdf8;
+        background: var(--accent);
+        box-shadow: 0 0 12px var(--accent);
       }
       h1 {
         font-size: 22px;
@@ -54,7 +110,7 @@
       }
       p {
         margin: 0 0 20px;
-        color: #94a3b8;
+        color: var(--muted);
         line-height: 1.5;
         font-size: 15px;
       }
@@ -62,7 +118,7 @@
         font-size: 13px;
         text-transform: uppercase;
         letter-spacing: 0.08em;
-        color: #64748b;
+        color: var(--heading);
         margin: 0 0 12px;
       }
       ul {
@@ -78,26 +134,38 @@
         justify-content: space-between;
         padding: 12px 14px;
         border-radius: 10px;
-        background: #1e293b;
-        color: #e2e8f0;
+        background: var(--item);
+        color: var(--text);
         text-decoration: none;
         font-size: 15px;
         transition: background 0.15s ease;
       }
       li a:hover,
       li a:focus {
-        background: #273449;
+        background: var(--item-hover);
       }
       li a span.arrow {
-        color: #38bdf8;
+        color: var(--accent);
+      }
+      .queue {
+        margin: 0 0 20px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        background: var(--item);
+        color: var(--text);
+        font-size: 14px;
+        line-height: 1.4;
+      }
+      .queue[hidden] {
+        display: none;
       }
       button {
         width: 100%;
         padding: 13px 16px;
         border: none;
         border-radius: 10px;
-        background: #38bdf8;
-        color: #0b1120;
+        background: var(--accent);
+        color: var(--accent-text);
         font-size: 15px;
         font-weight: 600;
         cursor: pointer;
@@ -105,12 +173,12 @@
       }
       button:hover,
       button:focus {
-        background: #7dd3fc;
+        background: var(--accent-hover);
       }
       .status {
         margin-top: 14px;
         font-size: 13px;
-        color: #94a3b8;
+        color: var(--muted);
         text-align: center;
         min-height: 18px;
       }
@@ -119,19 +187,21 @@
   <body>
     <main class="card">
       <div class="brand"><span class="brand-dot"></span>Amana</div>
-      <h1>You're offline</h1>
-      <p>
+      <h1 id="heading">You're offline</h1>
+      <p id="description">
         We can't reach the network right now. Some sections you've visited
         recently may still be available from your device cache.
       </p>
 
-      <h2>Available cached sections</h2>
+      <div class="queue" id="queue" role="status" aria-live="polite" hidden></div>
+
+      <h2 id="cached-heading">Available cached sections</h2>
       <ul>
-        <li><a href="/trades">View Cached Trades <span class="arrow">→</span></a></li>
-        <li><a href="/wallet">Check Wallet <span class="arrow">→</span></a></li>
+        <li><a href="/trades" id="link-trades">View Cached Trades <span class="arrow">→</span></a></li>
+        <li><a href="/wallet" id="link-wallet">Check Wallet <span class="arrow">→</span></a></li>
       </ul>
 
-      <button type="button" id="retry">Try Reconnecting</button>
+      <button type="button" id="retry">Retry now</button>
       <div class="status" id="status" role="status" aria-live="polite"></div>
     </main>
 
@@ -139,29 +209,169 @@
       (function () {
         var button = document.getElementById("retry");
         var status = document.getElementById("status");
+        var queueEl = document.getElementById("queue");
+
+        var STRINGS = {
+          en: {
+            heading: "You're offline",
+            description:
+              "We can't reach the network right now. Some sections you've visited recently may still be available from your device cache.",
+            cachedHeading: "Available cached sections",
+            trades: "View Cached Trades",
+            wallet: "Check Wallet",
+            retry: "Retry now",
+            restored: "Connection restored. Reloading…",
+            stillOffline: "Still offline. Check your connection and try again.",
+            checking: "Checking connection…",
+            queuedOne: "1 queued action is saved and will sync automatically.",
+            queuedMany: "{n} queued actions are saved and will sync automatically."
+          },
+          ha: {
+            heading: "Ba ka da intanet",
+            description:
+              "Ba za mu iya isa hanyar sadarwa a yanzu ba. Wasu sassan da ka ziyarta kwanan nan na iya kasancewa a cache na na'urarka.",
+            cachedHeading: "Sassan da aka adana",
+            trades: "Duba Ciniki da aka Adana",
+            wallet: "Duba Walat",
+            retry: "Sake gwadawa yanzu",
+            restored: "An dawo da haɗin. Ana sake lodawa…",
+            stillOffline: "Har yanzu ba a haɗe ba. Duba haɗinka ka sake gwadawa.",
+            checking: "Ana duba haɗin…",
+            queuedOne: "An adana aiki 1 da ke jira, zai daidaita kai tsaye.",
+            queuedMany: "An adana ayyuka {n} da ke jira, za su daidaita kai tsaye."
+          },
+          yo: {
+            heading: "O ko ni lori ayelujara",
+            description:
+              "A ko le de ọdọ nẹtiwọọki ni bayi. Diẹ ninu awọn apakan ti o ṣabẹwo si laipẹ le tun wa ninu kaṣe ẹrọ rẹ.",
+            cachedHeading: "Awọn apakan ti a fipamọ",
+            trades: "Wo Awọn Iṣowo ti a Fipamọ",
+            wallet: "Ṣayẹwo Apamọwọ",
+            retry: "Tun gbiyanju ni bayi",
+            restored: "Asopọ ti pada. N tun gbe wọle…",
+            stillOffline: "Ṣi wa ni ita. Ṣayẹwo asopọ rẹ ki o tun gbiyanju.",
+            checking: "N ṣayẹwo asopọ…",
+            queuedOne: "Iṣe 1 ti o wa ni ila ti wa ni fipamọ yoo mu ṣiṣẹ laifọwọyi.",
+            queuedMany: "Awọn iṣe {n} ti o wa ni ila ti wa ni fipamọ yoo mu ṣiṣẹ laifọwọyi."
+          },
+          ig: {
+            heading: "Ị nọghị na ntanetị",
+            description:
+              "Anyị enweghị ike iru netwọk ugbu a. Ụfọdụ ngalaba ị gara nso a nwere ike ịdị na cache ngwaọrụ gị.",
+            cachedHeading: "Ngalaba echekwara",
+            trades: "Lee Azụmahịa Echekwara",
+            wallet: "Lelee Obere Akpa",
+            retry: "Nwaa ọzọ ugbu a",
+            restored: "Eweghachiri njikọ. Na-ebugharị…",
+            stillOffline: "Ka na-anọghị na ntanetị. Lelee njikọ gị ma nwaa ọzọ.",
+            checking: "Na-elele njikọ…",
+            queuedOne: "Echekwara omume 1 na-echere, ọ ga-emekọrịta n'onwe ya.",
+            queuedMany: "Echekwara omume {n} na-echere, ha ga-emekọrịta n'onwe ha."
+          }
+        };
+
+        function readStorage(key) {
+          try {
+            return window.localStorage.getItem(key);
+          } catch (e) {
+            return null;
+          }
+        }
+
+        function detectLocale() {
+          var raw = readStorage("amana-locale") || readStorage("locale") || "";
+          var code = String(raw).toLowerCase().split(/[-_]/)[0];
+          return STRINGS[code] ? code : "en";
+        }
+
+        function applyTheme() {
+          var pref = readStorage("amana-theme-preference");
+          if (pref === "light" || pref === "dark") {
+            document.documentElement.setAttribute("data-theme", pref);
+          } else {
+            document.documentElement.removeAttribute("data-theme");
+          }
+        }
+
+        var locale = detectLocale();
+        var t = STRINGS[locale];
+        document.documentElement.lang = locale;
+
+        document.getElementById("heading").textContent = t.heading;
+        document.getElementById("description").textContent = t.description;
+        document.getElementById("cached-heading").textContent = t.cachedHeading;
+        document.getElementById("link-trades").firstChild.textContent = t.trades + " ";
+        document.getElementById("link-wallet").firstChild.textContent = t.wallet + " ";
+        button.textContent = t.retry;
+
+        function readQueueCount() {
+          try {
+            var raw = window.localStorage.getItem("amana-offline-queue");
+            if (!raw) return 0;
+            var parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed.length;
+            if (parsed && typeof parsed === "object") {
+              if (typeof parsed.length === "number") return parsed.length;
+              if (Array.isArray(parsed.items)) return parsed.items.length;
+            }
+            return 0;
+          } catch (e) {
+            return 0;
+          }
+        }
+
+        function renderQueue() {
+          var count = readQueueCount();
+          if (count > 0) {
+            queueEl.textContent =
+              count === 1
+                ? t.queuedOne
+                : t.queuedMany.replace("{n}", String(count));
+            queueEl.hidden = false;
+          } else {
+            queueEl.hidden = true;
+          }
+        }
+
+        function reloadTarget() {
+          var target = window.location.pathname + window.location.search;
+          if (target && target !== "/offline.html") {
+            window.location.replace(target);
+          } else {
+            window.location.reload();
+          }
+        }
 
         function updateStatus() {
           if (navigator.onLine) {
-            status.textContent = "Connection restored. Reloading…";
-            window.location.reload();
+            status.textContent = t.restored;
+            reloadTarget();
           } else {
-            status.textContent = "Still offline. Check your connection and try again.";
+            status.textContent = t.stillOffline;
           }
         }
 
         button.addEventListener("click", function () {
-          status.textContent = "Checking connection…";
+          status.textContent = t.checking;
           if (navigator.onLine) {
-            window.location.reload();
+            reloadTarget();
           } else {
             updateStatus();
           }
         });
 
         window.addEventListener("online", function () {
-          status.textContent = "Connection restored. Reloading…";
-          window.location.reload();
+          status.textContent = t.restored;
+          reloadTarget();
         });
+
+        window.addEventListener("storage", function (event) {
+          if (event.key === "amana-offline-queue") renderQueue();
+          if (event.key === "amana-theme-preference") applyTheme();
+        });
+
+        applyTheme();
+        renderQueue();
       })();
     </script>
   </body>

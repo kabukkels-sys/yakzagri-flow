@@ -225,44 +225,54 @@ export function cacheWrite<T>(
     if (!raw) continue;
     const bytes = raw.length * 2;
     totalBytes += bytes;
-    if (k === targetKey) continue; // overwriting this key frees its old bytes
-    let lastUsed = 0;
+    if (k === targetKey) continue;
     try {
       const parsed = JSON.parse(raw) as { cachedAt?: number; lastAccessedAt?: number };
-      lastUsed = parsed.lastAccessedAt ?? parsed.cachedAt ?? 0;
+      candidates.push({
+        key: k,
+        bytes,
+        lastUsed: parsed.lastAccessedAt ?? parsed.cachedAt ?? 0,
+      });
     } catch {
-      // Corrupt entry — evict first
-      lastUsed = -Infinity;
+      candidates.push({ key: k, bytes, lastUsed: 0 });
     }
-    candidates.push({ key: k, bytes, lastUsed });
   }
 
-  // Account for the existing value at targetKey being replaced.
+  // Account for replacing an existing entry at targetKey.
   const existingRaw = localStorage.getItem(targetKey);
   const existingBytes = existingRaw ? existingRaw.length * 2 : 0;
-  totalBytes -= existingBytes;
+  let projected = totalBytes - existingBytes + entryBytes;
 
-  if (totalBytes + entryBytes > QUOTA_BYTES) {
+  if (projected > QUOTA_BYTES) {
     candidates.sort((a, b) => a.lastUsed - b.lastUsed);
-    for (const candidate of candidates) {
-      if (totalBytes + entryBytes <= QUOTA_BYTES) break;
-      localStorage.removeItem(candidate.key);
-      totalBytes -= candidate.bytes;
+    for (const c of candidates) {
+      if (projected <= QUOTA_BYTES) break;
+      localStorage.removeItem(c.key);
+      projected -= c.bytes;
     }
+  }
+
+  if (projected > QUOTA_BYTES) {
+    // Still cannot fit even after evicting everything else.
+    return;
   }
 
   try {
     localStorage.setItem(targetKey, serialised);
   } catch {
-    // localStorage full or blocked (e.g. private mode with full storage)
-    // Fail silently — the cache is best-effort
+    // QuotaExceededError or storage disabled — evict LRU and retry once.
+    evictLRU();
+    try {
+      localStorage.setItem(targetKey, serialised);
+    } catch {
+      // Give up silently; cache is best-effort.
+    }
   }
 }
 
 /**
- * Read a value from the cache.
- * Returns a hit (possibly stale) or a miss.
- * Recovers gracefully from corrupt storage by clearing the affected key.
+ * Read a value from the cache.  Returns the entry (possibly stale) and flags.
+ * Updates lastAccessedAt for LRU tracking.
  */
 export function cacheRead<T>(
   domain: CacheDomain,
@@ -272,37 +282,219 @@ export function cacheRead<T>(
     return { entry: null, isStale: false, isMiss: true };
   }
 
-  const raw = localStorage.getItem(storageKey(domain, key));
+  const k = storageKey(domain, key);
+  const raw = localStorage.getItem(k);
   if (!raw) {
     return { entry: null, isStale: false, isMiss: true };
   }
 
   try {
-    const entry = JSON.parse(raw) as CacheEntry<T>;
-    const now = Date.now();
+    const parsed = JSON.parse(raw) as CacheEntry<T>;
+    if (
+      !parsed ||
+      typeof parsed.cachedAt !== "number" ||
+      !("data" in parsed)
+    ) {
+      throw new Error("Malformed cache entry");
+    }
+
     const ttl = TTL_MS[domain];
-    const isStale = now - entry.cachedAt > ttl;
+    const isStale = Date.now() - parsed.cachedAt > ttl;
 
-    // Update lastAccessedAt for true LRU tracking (throttled to avoid
-    // excessive writes on rapid repeated reads).
-    const lastAccessedAt = entry.lastAccessedAt ?? entry.cachedAt;
-    if (now - lastAccessedAt > 1000) {
-      entry.lastAccessedAt = now;
-      try {
-        localStorage.setItem(storageKey(domain, key), JSON.stringify(entry));
-      } catch {
-        // Best-effort — ignore write failures on access tracking
-      }
-    }
-
-    return { entry, isStale, isMiss: false };
-  } catch {
-    // Corrupt entry — clear it and report a miss
+    // Touch for LRU.
+    parsed.lastAccessedAt = Date.now();
     try {
-      localStorage.removeItem(storageKey(domain, key));
+      localStorage.setItem(k, JSON.stringify(parsed));
     } catch {
-      // ignore
+      // Best-effort touch.
     }
+
+    return {
+      entry: { ...parsed, isStale },
+      isStale,
+      isMiss: false,
+    };
+  } catch {
+    // Corruption recovery: clear this entry and report a miss.
+    localStorage.removeItem(k);
     return { entry: null, isStale: false, isMiss: true };
   }
+}
+
+/**
+ * Invalidate a single cache entry.
+ */
+export function cacheInvalidate(domain: CacheDomain, key: string): void {
+  if (!isBrowser()) return;
+  localStorage.removeItem(storageKey(domain, key));
+}
+
+/**
+ * Invalidate all entries for a domain.
+ */
+export function cacheInvalidateDomain(domain: CacheDomain): void {
+  if (!isBrowser()) return;
+  const prefix = `${STORAGE_PREFIX}:${domain}:`;
+  const toRemove: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k?.startsWith(prefix)) toRemove.push(k);
+  }
+  toRemove.forEach((k) => localStorage.removeItem(k));
+}
+
+// ─── IndexedDB blob store (offline PoD video queue, #582) ────────────────────
+
+const OFFLINE_DB_NAME = "amana_offline_db";
+const OFFLINE_DB_VERSION = 1;
+const POD_VIDEO_STORE = "pod-video-blobs";
+
+/** Metadata persisted alongside each queued PoD video blob. */
+export interface PodVideoBlobRecord {
+  hash: string;
+  name: string;
+  type: string;
+  createdAt: number;
+  blob: Blob;
+}
+
+function isIndexedDbAvailable(): boolean {
+  return typeof indexedDB !== "undefined";
+}
+
+function openOfflineDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (!isIndexedDbAvailable()) {
+      reject(new Error("IndexedDB unavailable"));
+      return;
+    }
+    const request = indexedDB.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(POD_VIDEO_STORE)) {
+        db.createObjectStore(POD_VIDEO_STORE, { keyPath: "hash" });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("Failed to open offline DB"));
+  });
+}
+
+/**
+ * Check whether the origin has enough storage quota to persist a blob of
+ * `sizeBytes`.  Returns true when storage is sufficient (or when the browser
+ * cannot report quota, in which case we optimistically allow the write).
+ */
+export async function checkBlobQuota(sizeBytes: number): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.storage?.estimate) {
+    return true;
+  }
+  try {
+    const { quota, usage } = await navigator.storage.estimate();
+    if (typeof quota !== "number" || typeof usage !== "number") return true;
+    return quota - usage >= sizeBytes;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Persist a raw PoD video Blob in IndexedDB (no base64 inflation).
+ */
+export async function putPodVideoBlob(record: PodVideoBlobRecord): Promise<void> {
+  const db = await openOfflineDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(POD_VIDEO_STORE, "readwrite");
+      tx.objectStore(POD_VIDEO_STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("Failed to store video blob"));
+      tx.onabort = () => reject(tx.error ?? new Error("Video blob transaction aborted"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Retrieve all queued PoD video blobs, oldest first.
+ */
+export async function getAllPodVideoBlobs(): Promise<PodVideoBlobRecord[]> {
+  const db = await openOfflineDb();
+  try {
+    const records = await new Promise<PodVideoBlobRecord[]>((resolve, reject) => {
+      const tx = db.transaction(POD_VIDEO_STORE, "readonly");
+      const req = tx.objectStore(POD_VIDEO_STORE).getAll();
+      req.onsuccess = () => resolve((req.result as PodVideoBlobRecord[]) ?? []);
+      req.onerror = () => reject(req.error ?? new Error("Failed to read video blobs"));
+    });
+    return records.sort((a, b) => a.createdAt - b.createdAt);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Remove a single queued PoD video blob by hash.
+ */
+export async function deletePodVideoBlob(hash: string): Promise<void> {
+  const db = await openOfflineDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(POD_VIDEO_STORE, "readwrite");
+      tx.objectStore(POD_VIDEO_STORE).delete(hash);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("Failed to delete video blob"));
+      tx.onabort = () => reject(tx.error ?? new Error("Video blob delete aborted"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Purge all queued PoD video blobs (called on wallet disconnect).
+ */
+export async function purgePodVideoBlobs(): Promise<void> {
+  if (!isIndexedDbAvailable()) return;
+  try {
+    const db = await openOfflineDb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(POD_VIDEO_STORE, "readwrite");
+        tx.objectStore(POD_VIDEO_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("Failed to purge video blobs"));
+        tx.onabort = () => reject(tx.error ?? new Error("Video blob purge aborted"));
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Best-effort purge; never block sign-out.
+  }
+}
+
+/**
+ * Purge all sensitive user-scoped storage (localStorage keys + IndexedDB
+ * queued PoD video blobs).  Called on explicit wallet disconnect.
+ */
+export async function purgeSensitiveStorage(): Promise<void> {
+  if (isBrowser()) {
+    for (const key of SENSITIVE_STORAGE_KEYS) {
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        // ignore
+      }
+    }
+    // Also clear namespaced cache entries.
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k?.startsWith(STORAGE_PREFIX)) toRemove.push(k);
+    }
+    toRemove.forEach((k) => localStorage.removeItem(k));
+  }
+  await purgePodVideoBlobs();
 }

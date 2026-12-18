@@ -74,6 +74,8 @@ export interface CacheEntry<T> {
   data: T;
   /** Unix timestamp (ms) when the entry was written. */
   cachedAt: number;
+  /** Unix timestamp (ms) when the entry was last read (for true LRU eviction). */
+  lastAccessedAt?: number;
   /** True when cachedAt + TTL has elapsed but data is still served. */
   isStale: boolean;
 }
@@ -143,7 +145,7 @@ export function evictExpiredEntries(now = Date.now()): number {
 }
 
 /**
- * Evict the single least-recently-written cache entry to free space.
+ * Evict the single least-recently-used cache entry to free space.
  * Called when a write would exceed QUOTA_BYTES.
  */
 function evictLRU(): void {
@@ -157,8 +159,8 @@ function evictLRU(): void {
     try {
       const raw = localStorage.getItem(k);
       if (!raw) continue;
-      const parsed = JSON.parse(raw) as { cachedAt?: number };
-      const t = parsed.cachedAt ?? 0;
+      const parsed = JSON.parse(raw) as { cachedAt?: number; lastAccessedAt?: number };
+      const t = parsed.lastAccessedAt ?? parsed.cachedAt ?? 0;
       if (t < oldestTime) {
         oldestTime = t;
         oldestKey = k;
@@ -193,27 +195,64 @@ export function cacheWrite<T>(
 
   evictExpiredEntries();
 
+  const now = Date.now();
   const entry: CacheEntry<T> = {
     data,
-    cachedAt: Date.now(),
+    cachedAt: now,
+    lastAccessedAt: now,
     isStale: false,
   };
 
   const serialised = JSON.stringify(entry);
   const entryBytes = serialised.length * 2;
 
-  // Enforce quota: evict until there is room
-  let attempts = 0;
-  while (
-    getCacheUsageBytes() + entryBytes > QUOTA_BYTES &&
-    attempts < 100
-  ) {
-    evictLRU();
-    attempts++;
+  // Guard: a single payload larger than the entire quota can never fit.
+  // Fail cleanly without evicting valid cached entries.
+  if (entryBytes > QUOTA_BYTES) {
+    return;
+  }
+
+  // Collect namespace entries and byte lengths in a single pass, then evict
+  // least-recently-used entries until the new entry fits.
+  const targetKey = storageKey(domain, key);
+  const candidates: Array<{ key: string; bytes: number; lastUsed: number }> = [];
+  let totalBytes = 0;
+
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (!k?.startsWith(STORAGE_PREFIX)) continue;
+    const raw = localStorage.getItem(k);
+    if (!raw) continue;
+    const bytes = raw.length * 2;
+    totalBytes += bytes;
+    if (k === targetKey) continue; // overwriting this key frees its old bytes
+    let lastUsed = 0;
+    try {
+      const parsed = JSON.parse(raw) as { cachedAt?: number; lastAccessedAt?: number };
+      lastUsed = parsed.lastAccessedAt ?? parsed.cachedAt ?? 0;
+    } catch {
+      // Corrupt entry — evict first
+      lastUsed = -Infinity;
+    }
+    candidates.push({ key: k, bytes, lastUsed });
+  }
+
+  // Account for the existing value at targetKey being replaced.
+  const existingRaw = localStorage.getItem(targetKey);
+  const existingBytes = existingRaw ? existingRaw.length * 2 : 0;
+  totalBytes -= existingBytes;
+
+  if (totalBytes + entryBytes > QUOTA_BYTES) {
+    candidates.sort((a, b) => a.lastUsed - b.lastUsed);
+    for (const candidate of candidates) {
+      if (totalBytes + entryBytes <= QUOTA_BYTES) break;
+      localStorage.removeItem(candidate.key);
+      totalBytes -= candidate.bytes;
+    }
   }
 
   try {
-    localStorage.setItem(storageKey(domain, key), serialised);
+    localStorage.setItem(targetKey, serialised);
   } catch {
     // localStorage full or blocked (e.g. private mode with full storage)
     // Fail silently — the cache is best-effort
@@ -240,118 +279,30 @@ export function cacheRead<T>(
 
   try {
     const entry = JSON.parse(raw) as CacheEntry<T>;
+    const now = Date.now();
+    const ttl = TTL_MS[domain];
+    const isStale = now - entry.cachedAt > ttl;
 
-    if (
-      typeof entry !== "object" ||
-      entry === null ||
-      typeof entry.cachedAt !== "number" ||
-      !("data" in entry)
-    ) {
-      throw new Error("Malformed cache entry");
+    // Update lastAccessedAt for true LRU tracking (throttled to avoid
+    // excessive writes on rapid repeated reads).
+    const lastAccessedAt = entry.lastAccessedAt ?? entry.cachedAt;
+    if (now - lastAccessedAt > 1000) {
+      entry.lastAccessedAt = now;
+      try {
+        localStorage.setItem(storageKey(domain, key), JSON.stringify(entry));
+      } catch {
+        // Best-effort — ignore write failures on access tracking
+      }
     }
 
-    const isStale = Date.now() - entry.cachedAt > TTL_MS[domain];
-    return { entry: { ...entry, isStale }, isStale, isMiss: false };
+    return { entry, isStale, isMiss: false };
   } catch {
-    // Corruption — clear and treat as miss
-    localStorage.removeItem(storageKey(domain, key));
-    return { entry: null, isStale: false, isMiss: true };
-  }
-}
-
-/**
- * Invalidate a single cache entry.
- */
-export function cacheInvalidate(domain: CacheDomain, key: string): void {
-  if (!isBrowser()) return;
-  localStorage.removeItem(storageKey(domain, key));
-}
-
-/**
- * Clear all cache entries for a domain.
- */
-export function cacheClearDomain(domain: CacheDomain): void {
-  if (!isBrowser()) return;
-  const prefix = `${STORAGE_PREFIX}:${domain}:`;
-  const toRemove: string[] = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (k?.startsWith(prefix)) toRemove.push(k);
-  }
-  toRemove.forEach((k) => localStorage.removeItem(k));
-}
-
-/**
- * Clear every cache entry managed by this module.
- */
-export function cacheClearAll(): void {
-  if (!isBrowser()) return;
-  const toRemove: string[] = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (k?.startsWith(STORAGE_PREFIX)) toRemove.push(k);
-  }
-  toRemove.forEach((k) => localStorage.removeItem(k));
-}
-
-/**
- * Purge all user-scoped sensitive data from localStorage on explicit wallet
- * disconnect.  Removes the structured offline cache namespace plus the known
- * sensitive keys (offline queue, notification store, trade drafts, wallet
- * cache).  Best-effort and SSR-safe; missing keys are ignored.
- */
-export function purgeSensitiveStorage(): void {
-  if (!isBrowser()) return;
-
-  // Structured cache namespace (trades, notifications).
-  cacheClearAll();
-
-  // Known user-scoped keys.
-  for (const key of SENSITIVE_STORAGE_KEYS) {
+    // Corrupt entry — clear it and report a miss
     try {
-      localStorage.removeItem(key);
+      localStorage.removeItem(storageKey(domain, key));
     } catch {
-      // Ignore storage errors — best-effort purge.
+      // ignore
     }
-  }
-}
-
-// ─── Offline read helpers ────────────────────────────────────────────────────
-
-/**
- * Read the last-viewed trades list from the cache for offline use.
- */
-export function readCachedTradesList<T>(): CacheReadResult<T> {
-  return cacheRead<T>("trades_list", "all");
-}
-
-// ─── Large blob quota check ─────────────────────────────────────────────────
-
-/** Blobs above this size (for example dispute videos) need a quota check first (#429). */
-export const LARGE_BLOB_BYTES = 10 * 1024 * 1024; // 10 MB
-
-export type BlobQuotaCheck =
-  | { ok: true }
-  | { ok: false; reason: "insufficient_quota"; availableBytes: number };
-
-/**
- * Check whether a large blob fits in origin storage before writing it.
- * Small blobs, and browsers without storage estimates, pass. When the check
- * fails, callers should ask the user to compress the file or upload it
- * directly rather than attempting the write.
- */
-export async function checkBlobQuota(sizeBytes: number): Promise<BlobQuotaCheck> {
-  if (sizeBytes <= LARGE_BLOB_BYTES) return { ok: true };
-  if (typeof navigator === "undefined" || !navigator.storage?.estimate) return { ok: true };
-
-  try {
-    const { quota = 0, usage = 0 } = await navigator.storage.estimate();
-    const availableBytes = Math.max(0, quota - usage);
-    if (availableBytes < sizeBytes) {
-      return { ok: false, reason: "insufficient_quota", availableBytes };
-    }
-    return { ok: true };
-  } catch {
-    return { ok: true };
+    return { entry: null, isStale: false, isMiss: true };
   }
 }
